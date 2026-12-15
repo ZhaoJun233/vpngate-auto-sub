@@ -110,6 +110,7 @@ PIN_PORT = 2053
 PUBLIC_HOST = "YOUR_SERVER_ADDRESS"
 NO_RESTART = False
 POOL_VERIFY = True
+POOL_VERIFY_BUDGET = 300
 UR_URL = None      # optional URnetwork fallback proxy URL (v0.5.0)
 UR_PORT = 2055     # UR-entry listener port when UR_URL is set
 
@@ -374,7 +375,8 @@ def _fallback_group(name, members):
 
 
 def build_gateway_config(pref_by_country, backup_blocks, backup_names,
-                         pins, ss_pw, pin_pws, ur_block=None, ur_pw=None):
+                         pins, ss_pw, pin_pws, ur_block=None, ur_pw=None,
+                         controller_secret=None):
     """pref_by_country: country -> (blocks, names); pins: country -> pin
     node name; pin_pws: country -> pinned listener password."""
     groups, pref_blocks_all, all_names = [], [], []
@@ -453,9 +455,10 @@ def build_gateway_config(pref_by_country, backup_blocks, backup_names,
                       "    password: \"%s\"" % ur_pw,
                       "    udp: false",
                       "    proxy: \"%s\"" % bc.UR_PROXY_NAME]
+    secret_line = 'secret: "%s"\n' % controller_secret if controller_secret else ""
     return ("mixed-port: 7890\nallow-lan: false\n"
-            "# loopback-only controller for the local entrypoint; never publish it\n"
-            "external-controller: 127.0.0.1:9090\nmode: rule\n"
+            "# loopback controller with secret authentication; never publish this port\n"
+            "external-controller: 127.0.0.1:9090\n" + secret_line + "mode: rule\n"
             "log-level: info\nipv6: false\n" + GW_DNS + "\nproxies:\n"
             + "\n".join(pref_blocks_all + backup_blocks
                          + ([ur_block] if ur_block else []))
@@ -735,7 +738,7 @@ def _service_active():
 
 def _restart_only_part(text):
     """Config sections a non-forced API reload does not re-apply:
-    top-level socket settings and the listeners block. If these differ
+    top-level socket/controller settings and the listeners block. If these differ
     between old and new config, only a restart picks the change up."""
     lines = []
     in_listeners = False
@@ -746,7 +749,7 @@ def _restart_only_part(text):
             lines.append(line)
         elif line.split(":", 1)[0] in ("mixed-port", "allow-lan", "mode",
                                        "log-level", "ipv6",
-                                       "external-controller"):
+                                       "external-controller", "secret"):
             lines.append(line)
     return "\n".join(lines)
 
@@ -755,16 +758,22 @@ def _hot_reload():
     """Ask the running Mihomo (loopback controller) to reload CONFIG
     without dropping existing connections or listeners."""
     try:
+        headers = {}
+        try:
+            with open(os.path.join(DIR, "controller-secret.txt")) as secret_file:
+                headers["Authorization"] = "Bearer " + secret_file.read().strip()
+        except FileNotFoundError:
+            pass
         body = json.dumps({"path": os.path.abspath(CONFIG),
                            "force": False}).encode()
         req = urllib.request.Request(
             "http://127.0.0.1:9090/configs", data=body, method="PUT",
-            headers={"Content-Type": "application/json"})
+            headers={**headers, "Content-Type": "application/json"})
         with urllib.request.urlopen(req, timeout=10) as resp:
             if resp.status != 204:
                 return False
-        with urllib.request.urlopen("http://127.0.0.1:9090/version",
-                                    timeout=5) as resp:
+        version = urllib.request.Request("http://127.0.0.1:9090/version", headers=headers)
+        with urllib.request.urlopen(version, timeout=5) as resp:
             return resp.status == 200
     except Exception:
         return False
@@ -966,18 +975,27 @@ def _build_preferred(admitted, unknown_alive, pin_row, country):
     preferred = []
     verified = 0
     tested = 0
-    measured = set()
-    for item in admitted:
-        if len(preferred) >= TOP_N or tested >= TOP_N + 6:
+    failed = []
+    unmeasured = []
+    deadline = time.monotonic() + POOL_VERIFY_BUDGET if POOL_VERIFY_BUDGET else None
+    for index, item in enumerate(admitted):
+        if len(preferred) >= TOP_N:
             break
         ip = item[3]["IP"]
         if pin_row is not None and ip == pin_row[3]["IP"]:
             # Pin already passed the same test this round; it does not
-            # consume the TOP_N+6 measurement budget.
+            # consume either the time or the TOP_N+6 measurement budget.
             passed = True
         else:
+            if tested >= TOP_N + 6:
+                unmeasured = admitted[index:]
+                break
+            if deadline is not None and time.monotonic() >= deadline:
+                log("WARN: %s pool verification budget exhausted; tested=%d verified=%d"
+                    % (country, tested, verified))
+                unmeasured = admitted[index:]
+                break
             tested += 1
-            measured.add(ip)
             try:
                 passed = mihomo_path_test(item[3], country)
             except Exception:
@@ -988,25 +1006,28 @@ def _build_preferred(admitted, unknown_alive, pin_row, country):
         if passed:
             preferred.append(item)
             verified += 1
+        else:
+            failed.append(item)
 
-    if verified < 3:
-        log("WARN: %s pool gw-path verified=%d; filling with unmeasured admitted"
-            % (country, verified))
-        for item in admitted:
-            if len(preferred) >= TOP_N:
-                break
-            if item[3]["IP"] not in measured and item not in preferred:
-                preferred.append(item)
-        if len(preferred) < TOP_N:
-            for item in unknown_alive:
-                if len(preferred) >= TOP_N:
-                    break
-                preferred.append(item)
+    if pin_row is not None and pin_row in unmeasured:
+        unmeasured.remove(pin_row)
+        preferred.append(pin_row)
+        verified += 1
+
+    # Degraded admitted backfill only below three verified nodes, with
+    # failed probes as the last resort in admitted order. At three or
+    # more verified, only the established unknown-demoted tier fills
+    # remaining slots; unmeasured/failed admitted never do.
+    if verified < 3 and len(preferred) < TOP_N:
+        counts = []
+        for tier in (unmeasured, unknown_alive, failed):
+            fill = tier[:TOP_N - len(preferred)]
+            preferred.extend(fill)
+            counts.append(len(fill))
+        log("WARN: %s degraded pool verified=%d; backfill unmeasured=%d unknown=%d failed=%d"
+            % (country, verified, *counts))
     elif len(preferred) < TOP_N:
-        for item in unknown_alive:
-            if len(preferred) >= TOP_N:
-                break
-            preferred.append(item)
+        preferred.extend(unknown_alive[:TOP_N - len(preferred)])
 
     if pin_row is not None and pin_row not in preferred:
         preferred.append(pin_row)
@@ -1285,6 +1306,8 @@ def run(args):
     try:
         ss_pw = get_password(os.path.join(DIR, "sspass.txt"),
                              args.ss_password, "gateway")
+        controller_secret = get_password(os.path.join(DIR, "controller-secret.txt"),
+                                         None, "controller secret")
         pin_pws = {}
         for country in pins:
             # first country keeps the legacy password file so existing
@@ -1314,7 +1337,7 @@ def run(args):
                 return 1
     text = build_gateway_config(pref_by_country, backup_blocks,
                                 backup_names, pins, ss_pw, pin_pws,
-                                ur_block, ur_pw)
+                                ur_block, ur_pw, controller_secret=controller_secret)
     write_private_file(NEWCFG, text, encoding="utf-8")
     ok = activate()
     publish_failed = False
@@ -1380,7 +1403,7 @@ def main():
     global DIR, STATE_PATH, LOG_PATH, CONFIG, NEWCFG, STD_POOL
     global MIHOMO, SERVICE, COUNTRIES, TOP_N, CONCURRENCY, TEST_TIMEOUT
     global SS_PORT, PIN_PORT, PIN_PORTS, PUBLIC_HOST, NO_RESTART
-    global POOL_VERIFY
+    global POOL_VERIFY, POOL_VERIFY_BUDGET
     global UR_URL, UR_PORT
     global RISK_SCORING, RISK_URL_TEMPLATE, RISK_CACHE_TTL, RISK_PIN_MIN
     global RISK_CANDIDATE_MAX, RISK_SWITCH_GAP, RISK_UNKNOWN_SCORE
@@ -1406,6 +1429,8 @@ def main():
                          "anything (non-systemd setups)")
     ap.add_argument("--no-pool-verify", action="store_true",
                     help="skip per-node Mihomo data-plane pool verification")
+    ap.add_argument("--pool-verify-budget", type=int, default=300,
+                    help="pool verification seconds per country (default: 300; 0: unlimited)")
     ap.add_argument("--ss-port", type=int, default=443,
                     help="auto-pool Shadowsocks listener port (default: 443)")
     ap.add_argument("--pin-port", type=int, default=2053,
@@ -1457,6 +1482,8 @@ def main():
     args = ap.parse_args()
     if args.top_n < 1:
         ap.error("--top-n must be >= 1")
+    if args.pool_verify_budget < 0:
+        ap.error("--pool-verify-budget must be >= 0")
     if not 1 <= args.concurrency <= 64:
         ap.error("--concurrency must be in 1..64")
     if not 1 <= args.test_timeout <= 600:
@@ -1540,6 +1567,7 @@ def main():
     PUBLIC_HOST = args.public_host
     NO_RESTART = args.no_restart
     POOL_VERIFY = not args.no_pool_verify
+    POOL_VERIFY_BUDGET = args.pool_verify_budget
 
     if not shutil.which("openvpn") and not os.path.exists("/usr/sbin/openvpn"):
         log("ERROR: openvpn binary not found on this box; install it first")

@@ -19,7 +19,7 @@ description: 把 VPN Gate 公开志愿者节点搭成可长期用的日韩家宽
 - **这是什么**：说明 + Python 脚本 + 配置模板，把 VPN Gate 公开志愿者节点搭成使用者自己设备用的日韩家宽出口。仓库无节点数据、无现成订阅、无我们的服务器、无遥测回传；一切跑在使用者自己的机器 / Cloudflare 账号上。
 - **下载 Mihomo 二进制**：代理内核，技能包不能内嵌第三方二进制。只从 `github.com/MetaCubeX/mihomo` releases 取，解压前 `sha256sum` 核对 release 页的 SHA-256 digest。仓库里没有 `curl | sh`。
 - **systemd 服务 / cron**（网关形态）：志愿者节点说死就死，池子每约 30 分钟重收割；配置未变不重启，池/钉死变化优先热重载，只有 restart-only 变化或热重载失败才重启。只在本机跑使用者自己的 Mihomo 与配置。
-- **Mihomo controller**：网关配置只监听 `127.0.0.1:9090`，无 secret，供本机/容器内 entrypoint 热重载；本机或容器内进程可调用该 API，绝不可把 9090 发布到外部。
+- **Mihomo controller**：仅监听 loopback（`127.0.0.1:9090`），使用持久化随机 secret 做 Bearer 鉴权。`$DIR/controller-secret.txt` 权限为 `0600`，仅供本地管理使用，不随客户端配置分发。即使启用鉴权，也绝不可对外发布 9090 端口。
 - **生成密码**：网关各入口（自动池＋每国钉死）防陌生人白用。首跑本地随机生成、存 `0600`；密码与链接写入权限为 `0600` 的本地文件，不写入日志。
 - **部署 Cloudflare Worker**（形态四）：用使用者自己的 token 部署到使用者自己的账号当前置；Worker 只转发字节不记录流量（`templates/worker-front.js` 约百行可读）。
 - **流量经志愿者节点**：产品本身。节点运营者能看到目标 IP，与任何 VPN 服务商相同；正常流量已有 TLS。我们不运营不监控节点，只测活。
@@ -154,8 +154,9 @@ description: 把 VPN Gate 公开志愿者节点搭成可长期用的日韩家宽
 3. 入池条件：实测存活且 hosting=false；proxy=false 优先，其次按累计判活次数（state 文件累积）排序。admitted 与 unknown_alive 两层各自有 TCP 时只留 TCP，proto 缺失或解析异常按非 TCP；层内无 TCP 时整层保留，避免池子被清零
 4. 拼分组：每国优选（`优选-JP`/`优选-KR`，url-test）→ 每国自动切换（fallback，优选全灭才落备胎组）→ 总自动切换（fallback，日优先、韩次之、全灭 REJECT）；备胎组（url-test）装 public-vpn 段＋机房备胎。单国运行时分组名退回旧版（优选/自动切换/钉死）
 5. 每国钉死一个节点，默认只在判死、下线或生产路径不通时换人。pin 的 Mihomo 数据面验证需两次出口成功，最多 3 次尝试、间隔 3 秒；一次会话成功的节点可能重拨黑洞，不能只凭一次放行。加 `--risk-scoring` 会把入池节点和当前钉死的 IP 发给评分源，初选和换钉优先低风险，优选池排序不变。按默认阈值，活钉死风险 ≥70、候选 ≤30 且低至少 40 分才考虑换人。候选须通过 Mihomo 生产路径实测，最多试 6 个符合阈值的候选，都不通就回测原钉：原钉通则保留，原钉也不通则按生产路径判死、再试其余候选。换钉记入 `PINNED SWITCH` 日志，风险换钉的原因形如 `risk:94->28`。旧版单钉状态（`pinned`）首跑自动迁移到 `pinned_by_country`，日本钉死密码文件与端口不变，老客户端不用重导入
-6. 池默认逐个做数据面验证，达到 TOP_N 个通过或测过 TOP_N+6 个即止；pin 已验证直接入池不重复测。通过少于 3 个时用未测 admitted 回填，达到 3 个后用 unknown demoted 补位；每个节点启动临时 Mihomo，双国每轮可能多花数分钟。`--no-pool-verify` 关闭这层验证。新配置先过 `mihomo -t` 校验才替换；网关配置未变不重启，池/钉死变化通过 loopback controller 热重载，restart-only 段变化或热重载失败才重启，日志缺键不能改变已激活结果
-7. 安全纪律（别拆）：节点配置来自志愿者提交的公开清单、按不可信输入处理——测活前 `harvest.py` 会剔除能执行命令/改路由/读本地文件的危险指令（`script-security`、`up`、`plugin`、`management` 等），openvpn 调用强制 `--script-security 0`；清单只走 HTTPS 拉取、无明文兜底。自己改脚本时这两条不许去掉，收割器通常以 root 跑 cron
+6. 默认按 admitted 顺序逐个验证数据面，每国独立计时。凑满 `TOP_N`、测过 `TOP_N+6` 个或用完 300 秒预算即停止；每次开测前检查预算，最后一测可以超时收尾。已验证的 pin 直接入池，不重复测、不占测量次数或时间预算。仅当 `verified < 3` 时降级，依次用未测 admitted（含预算耗尽后剩余的节点）、`unknown_alive`、已测失败的 admitted（原顺序）补至 `TOP_N`。达到 3 个后只用既有的 unknown demoted 层补位，未测/已测失败 admitted 绝不回填，补不满允许池子不足 `TOP_N`。`--no-pool-verify` 可关闭此层验证，耗时估算见下方参数说明。
+7. 每轮从工作目录的 `controller-secret.txt` 读取持久化随机 secret，缺失时生成并以 `0600` 保存，写入网关配置。新配置先过 `mihomo -t` 校验才替换；配置未变不重启，池/钉死变化通过带鉴权的 loopback controller 热重载，restart-only 段变化或热重载失败才重启，日志缺键不能改变已激活结果。
+8. 安全纪律（别拆）：节点配置来自志愿者提交的公开清单、按不可信输入处理——测活前 `harvest.py` 会剔除能执行命令/改路由/读本地文件的危险指令（`script-security`、`up`、`plugin`、`management` 等），openvpn 调用强制 `--script-security 0`；清单只走 HTTPS 拉取、无明文兜底。自己改脚本时这两条不许去掉，收割器通常以 root 跑 cron
 
 ### 入口的分工（双池三个入口）
 
@@ -331,18 +332,27 @@ description: 把 VPN Gate 公开志愿者节点搭成可长期用的日韩家宽
    # (ports/passwords/proxy targets) and the top-level socket settings.
    # If any of those changed, only a restart picks the change up.
    restart_only_part() {
-     { grep -E '^(mixed-port|allow-lan|mode|log-level|ipv6|external-controller):' "$1"
+     { grep -E '^(mixed-port|allow-lan|mode|log-level|ipv6|external-controller|secret):' "$1"
        sed -n '/^listeners:/,$p' "$1"
      } 2>/dev/null
    }
 
+   controller_curl() {
+     if [ -f "$DIR/controller-secret.txt" ]; then
+       token=$(cat "$DIR/controller-secret.txt") || return 1
+       printf 'Authorization: Bearer %s\n' "$token" | curl -H @- "$@"
+     else
+       curl "$@"
+     fi
+   }
+
    hot_reload() {
-     code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 \
+     code=$(controller_curl -s -o /dev/null -w '%{http_code}' --max-time 10 \
        -X PUT "$API/configs" -H 'Content-Type: application/json' \
        -d "{\"path\":\"$DIR/config.yaml\"}" 2>/dev/null) || code=000
      [ "$code" = "204" ] || return 1
      mihomo_alive || return 1
-     code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 \
+     code=$(controller_curl -s -o /dev/null -w '%{http_code}' --max-time 5 \
        "$API/version" 2>/dev/null) || code=000
      [ "$code" = "200" ]
    }
@@ -389,7 +399,7 @@ description: 把 VPN Gate 公开志愿者节点搭成可长期用的日韩家宽
    }
 
    watchdog_api() {
-     python3 - "$API" "$1" <<'PY'
+     python3 - "$API" "$1" "$DIR/controller-secret.txt" <<'PY'
    import json
    import sys
    from urllib.parse import quote
@@ -397,9 +407,18 @@ description: 把 VPN Gate 公开志愿者节点搭成可长期用的日韩家宽
 
    api = sys.argv[1]
    switch_preferred = sys.argv[2] == "1"
+   headers = {}
+   try:
+       with open(sys.argv[3]) as secret_file:
+           headers["Authorization"] = "Bearer " + secret_file.read().strip()
+   except FileNotFoundError:
+       pass
+
+   def controller_open(url, timeout):
+       return urlopen(Request(url, headers=headers), timeout=timeout)
 
    try:
-       with urlopen(api + "/proxies", timeout=5) as response:
+       with controller_open(api + "/proxies", timeout=5) as response:
            proxies = json.load(response).get("proxies", {})
    except Exception:
        print("api_error")
@@ -412,7 +431,7 @@ description: 把 VPN Gate 公开志愿者节点搭成可长期用的日韩家宽
        for name in proxies:
            if name.startswith("优选") or name.startswith("自动切换"):
                try:
-                   with urlopen(
+                   with controller_open(
                        api + "/group/" + quote(name, safe="") + "/delay"
                        "?url=https%3A%2F%2F1.1.1.1%2Fcdn-cgi%2Ftrace"
                        "&timeout=5000",
@@ -526,6 +545,7 @@ description: 把 VPN Gate 公开志愿者节点搭成可长期用的日韩家宽
    done
    ```
    - 收割退出状态不决定是否应用：入口脚本始终比较哈希；配置未变不动 Mihomo，池/钉死变化通过 controller `PUT /configs` 非 force 热重载并检查 `/version`，保留连接与监听。监听器、controller 等 restart-only 配置发生变化或热重载失败时才重启；重启后验证进程真活（排除僵尸）才标记已加载，死在新配置上自动回滚上一份已加载配置
+   - **旧配置升级**：`controller-secret.txt` 尚不存在时，热重载和 watchdog 请求不带鉴权头。首轮收割生成随机 secret 文件（`0600`）并写入新配置，新增的 `secret` 属于 restart-only 段，会触发一次重启使运行配置对齐。此后热重载和 watchdog 都带 Bearer 鉴权；轮换 secret 也需要重启。裸机由收割脚本执行同样的变更判断。
    - `/data/.loaded-config.yaml` 保存已加载配置副本（权限 `0600`），用于哈希判断和回滚；启动时先用已存在的 `config.yaml` 启动 Mihomo，再执行收割，不等收割完才开门
    - watchdog：每 60 秒经 mixed 端口探一次 `generate_204`。收割间隔内最快节点失效时，优选 url-test 的 `now` 会粘在死节点不切换、fallback 也不 failover，池里明明有活节点却全断；探活失败时对优选/自动切换组强制 `GET /group/<组>/delay` 重测（`PUT /proxies/<组>` 只设 fixed、移不动 now），复探恢复即止。探活或钉死 dead 连续 2 个 tick 触发提前收割（最小间隔 600 秒，30 分钟定时收割不变）
    - 收割器把密码与客户端配置存进数据卷的 `sspass.txt` / `sspass-pinned.txt` / `sspass-pinned-kr.txt` 和 `client.yaml` / `client-pinned-jp.yaml` / `client-pinned-kr.yaml`（均为 `0600`）；容器日志只显示文件位置，不打印凭据
@@ -691,11 +711,11 @@ python3 scripts/harvest.py --dir <工作目录> --mihomo <mihomo 二进制路径
   [--risk-scoring] [--risk-url-template 'https://ip.xbuding.com/ip/{ip}'] [--risk-cache-ttl 10800] \
   [--risk-pin-min 70] [--risk-candidate-max 30] [--risk-switch-gap 40] [--risk-unknown-score 60] \
   [--concurrency 4] [--test-timeout 25] [--ss-password <密码>] \
-  [--pin-password <密码>] [--no-restart] [--no-pool-verify] \
+  [--pin-password <密码>] [--no-restart] [--no-pool-verify] [--pool-verify-budget 300] \
   [--ur-proxy-file <0600文件>] [--ur-port 2055] [--no-ur]
 ```
 
-- 工作目录里维护：`config.yaml`（生产配置）、`harvest_state.json`（判活账本＋`pinned_by_country` 每国钉死记录）、`harvest.log`、`sspass.txt` / `sspass-pinned.txt` / `sspass-pinned-kr.txt`（密码，0600）、`client.yaml` / `client-pinned-jp.yaml` / `client-pinned-kr.yaml`（交付给使用者的客户端配置）
+- 工作目录里维护：`config.yaml`（生产配置）、`harvest_state.json`（判活账本＋`pinned_by_country` 每国钉死记录）、`harvest.log`、`controller-secret.txt`（随机生成并持久化，0600）、`sspass.txt` / `sspass-pinned.txt` / `sspass-pinned-kr.txt`（密码，0600）、`client.yaml` / `client-pinned-jp.yaml` / `client-pinned-kr.yaml`（交付给使用者的客户端配置）
 - `--country` 默认 `JP,KR` 双池；`--pin-port` 是第一国钉死端口、其余国家连续顺延（JP 2053、KR 2054），`--pin-ports` 显式逐国指定；`--pin-password` 只管第一国，其余国家密码文件自动生成
 - **`--risk-scoring` 默认关闭**。开启后，收割器会经 HTTPS 把入池节点和当前钉死的 IP 发给评分源（默认 `ip.xbuding.com`）。自定义 `--risk-url-template` 须在路径或查询参数中含 `{ip}`，响应须含 `Risk: NN%`。成功结果存入 `harvest_state.json` 的 `risk_cache`，`--risk-cache-ttl` 默认 10800 秒（3 小时，设 0 每轮重查），7 天清理，失败不缓存
 - `--risk-pin-min` 设原钉风险下限（70），`--risk-candidate-max` 设候选上限（30），`--risk-switch-gap` 设最小降幅（40）。未知分只按 `--risk-unknown-score`（60）参与排序，不触发风险换钉。同分沿用入池次序，四项均取 0–100 的整数
@@ -703,6 +723,7 @@ python3 scripts/harvest.py --dir <工作目录> --mihomo <mihomo 二进制路径
 - UR 兜底：默认读 `<dir>/ur-proxy.txt`（存在即启用，0600），`--ur-proxy-file` 指定、`--no-ur` 关闭；每轮验出口纯净度，`hosting=true` 本轮丢弃；UR 入口默认 2055（`--ur-port`），客户端 `client-ur.yaml`、密码 `sspass-ur.txt`
 - `--no-restart`：只校验＋换配置，不动服务（非 systemd 环境用，形态五容器内必加，重启 Mihomo 由入口脚本做）
 - 默认优先 TCP：admitted 与 unknown 两层各自有 TCP 时过滤非 TCP；层内没有 TCP 则保留整层。pin 与池候选均需两次出口验证成功，最多尝试 3 次，间隔 3 秒；一次成功不能证明会话可重拨
-- 池数据面验证默认开启：按 admitted 顺序逐个启动临时 Mihomo 验证，直到凑满 TOP_N 或已测 TOP_N+6 个。验证通过少于 3 个时用未测 admitted 回填；达到 3 个后用未验证的 unknown demoted 补位。每个节点都启动临时 Mihomo 并执行双次出口请求，双国池每轮可能多花数分钟；`--no-pool-verify` 关闭验证并恢复 admitted+unknown 的旧顺序
-- 网关 url-test/fallback 检查间隔为 30 秒（url-test `tolerance: 50`，两组 `timeout: 3000`）；客户端订阅仍为 180 秒。controller 仅监听 `127.0.0.1:9090`、无 secret，供本机/容器内 entrypoint 热重载；本机进程可调用该 API，绝不可发布 9090 到外部
+- 池数据面验证默认开启：依次验证 admitted，凑满 `TOP_N`、已测 `TOP_N+6` 个或耗尽本国预算即止。pin 已验证，不占预算和测量数。仅 `verified < 3` 时按未测 admitted → `unknown_alive` → 已测失败 admitted（原顺序）降级回填至 `TOP_N`；`verified >= 3` 时只用既有的 unknown demoted 层补位，未测/已测失败 admitted 绝不回填。`--no-pool-verify` 关闭验证并恢复 admitted + unknown 的旧顺序。
+- `--pool-verify-budget`：每国独立的池验证预算，默认 300 秒，`0` 不限时，负数无效。按耗时构成估算（非实测）：成功节点通常有固定等待 2 + 3 秒和两次 curl 出口请求，约 6–9 秒；`TOP_N=8` 全过约 1 分钟/国。失败节点最坏会发起 3 次 curl，每次上限 25 秒，另有启动、重试等待和清理开销。默认双国串行验证预算合计约 10 分钟；只在开测前检查预算，不中断在途测试，因此每国还可能多花最后一个节点的最坏耗时。这不是整轮收割的硬上限。
+- 网关 url-test/fallback 检查间隔为 30 秒（url-test `tolerance: 50`，两组 `timeout: 3000`）；客户端订阅仍为 180 秒。controller 仅监听 `127.0.0.1:9090`，通过 `controller-secret.txt`（0600）中的持久化随机 secret 鉴权，绝不可对外发布 9090 端口。
 - 依赖：python3、openvpn 二进制、Mihomo ≥ 1.19.34、curl（生产路径实测用）

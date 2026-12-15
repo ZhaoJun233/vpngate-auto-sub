@@ -1,5 +1,6 @@
 """Offline regression tests for gateway reliability policies."""
 import base64
+import io
 import importlib.util
 import pathlib
 import tempfile
@@ -92,16 +93,60 @@ class PoolVerificationTests(unittest.TestCase):
         self.assertTrue(all(item in preferred for item in (items[0], items[1],
                                                            items[11], items[12])))
 
-    def test_three_verified_uses_unknown_for_remaining_slots(self):
+    def test_degraded_pool_uses_failed_admitted_last_in_original_order(self):
+        harvest.TOP_N = 5
+        admitted = self.items(12)
+        unknown = self.items(1, 20)
+        with mock.patch.object(harvest, "mihomo_path_test",
+                               side_effect=[False, True] + [False] * 9), \
+                mock.patch.object(harvest, "log"):
+            preferred, verified, tested = harvest._build_preferred(
+                admitted, unknown, None, "JP")
+        self.assertEqual((verified, tested), (1, 11))
+        self.assertEqual(preferred, [admitted[1], admitted[11], unknown[0],
+                                     admitted[0], admitted[2]])
+
+    def test_three_verified_uses_unknown_but_never_failed_candidates(self):
         admitted = self.items(5)
         unknown = self.items(2, 20)
-        with mock.patch.object(harvest, "mihomo_path_test", return_value=True), \
+        with mock.patch.object(harvest, "mihomo_path_test",
+                               side_effect=[True, True, False, False]), \
                 mock.patch.object(harvest, "log"):
-            preferred, verified, _ = harvest._build_preferred(
-                admitted[:3], unknown, admitted[0], "JP")
-        self.assertEqual(verified, 3)
-        self.assertEqual(len(preferred), 4)
-        self.assertIn(unknown[0], preferred)
+            preferred, verified, tested = harvest._build_preferred(
+                admitted, unknown, admitted[0], "JP")
+        self.assertEqual((verified, tested), (3, 4))
+        self.assertEqual(preferred, admitted[:3] + [unknown[0]])
+
+    def test_budget_stops_after_first_probe_and_preserves_unmeasured_tier(self):
+        admitted = self.items(6)
+        with mock.patch.object(harvest, "POOL_VERIFY_BUDGET", 5), \
+                mock.patch.object(harvest.time, "monotonic", side_effect=[10, 10, 15]), \
+                mock.patch.object(harvest, "mihomo_path_test", return_value=False) as probe, \
+                mock.patch.object(harvest, "log"):
+            preferred, verified, tested = harvest._build_preferred(
+                admitted, self.items(1, 20), admitted[0], "JP")
+        probe.assert_called_once_with(admitted[1][3], "JP")
+        self.assertEqual((verified, tested), (1, 1))
+        self.assertEqual(preferred, [admitted[0]] + admitted[2:5])
+
+    def test_late_pin_counts_as_third_verified_after_budget_expires(self):
+        admitted = self.items(5)
+        with mock.patch.object(harvest, "POOL_VERIFY_BUDGET", 5), \
+                mock.patch.object(harvest.time, "monotonic", side_effect=[0, 0, 2, 5]), \
+                mock.patch.object(harvest, "mihomo_path_test", return_value=True), \
+                mock.patch.object(harvest, "log"):
+            result = harvest._build_preferred(admitted, self.items(1, 20), admitted[-1], "JP")
+        self.assertEqual(result, (admitted[:2] + [admitted[-1]]
+                                  + self.items(1, 20), 3, 2))
+
+    def test_zero_budget_allows_slow_probes(self):
+        admitted = self.items(4)
+        with mock.patch.object(harvest, "POOL_VERIFY_BUDGET", 0), \
+                mock.patch.object(harvest.time, "monotonic", side_effect=range(0, 6000, 500)), \
+                mock.patch.object(harvest, "mihomo_path_test", return_value=True), \
+                mock.patch.object(harvest, "log"):
+            result = harvest._build_preferred(admitted, [], None, "JP")
+        self.assertEqual(result, (admitted, 4, 4))
 
     def test_no_pool_verify_restores_old_order(self):
         harvest.POOL_VERIFY = False
@@ -115,6 +160,39 @@ class PoolVerificationTests(unittest.TestCase):
         self.assertEqual((verified, tested), (0, 0))
         test.assert_not_called()
 
+
+class ControllerTests(unittest.TestCase):
+    def test_controller_secret_is_optional_and_restart_only(self):
+        args = ({"JP": ([], ["node"])}, [], [], {"JP": "node"}, "stub", {"JP": "stub"})
+        with mock.patch.object(harvest, "COUNTRIES", ["JP"]), \
+                mock.patch.object(harvest, "PIN_PORTS", {"JP": 2053}):
+            legacy = harvest.build_gateway_config(*args)
+            current = harvest.build_gateway_config(*args, controller_secret="test-token")
+            rotated = harvest.build_gateway_config(*args, controller_secret="rotated-token")
+        self.assertNotRegex(legacy, r"(?m)^secret:")
+        self.assertRegex(current, r'(?m)^external-controller: .*\nsecret: "test-token"$')
+        self.assertNotEqual(harvest._restart_only_part(legacy), harvest._restart_only_part(current))
+        self.assertNotEqual(harvest._restart_only_part(current), harvest._restart_only_part(rotated))
+
+    def test_hot_reload_authorizes_both_requests_only_when_file_exists(self):
+        for token in (None, "test-token"):
+            with self.subTest(token=token), tempfile.TemporaryDirectory() as directory, \
+                    mock.patch.object(harvest, "DIR", directory), \
+                    mock.patch.object(harvest, "CONFIG", pathlib.Path(directory) / "config.yaml"), \
+                    mock.patch.object(harvest.urllib.request, "urlopen") as urlopen:
+                if token:
+                    (pathlib.Path(directory) / "controller-secret.txt").write_text(token + "\n")
+                responses = [mock.MagicMock(), mock.MagicMock()]
+                for response, status in zip(responses, (204, 200)):
+                    response.__enter__.return_value.status = status
+                urlopen.side_effect = responses
+                self.assertTrue(harvest._hot_reload())
+                requests = [call.args[0] for call in urlopen.call_args_list]
+                self.assertEqual([(req.get_method(), req.selector) for req in requests],
+                                 [("PUT", "/configs"), ("GET", "/version")])
+                for req in requests:
+                    self.assertEqual(req.get_header("Authorization"),
+                                     "Bearer " + token if token else None)
 
 class MihomoPathTests(unittest.TestCase):
     def run_path(self, outputs):
@@ -246,6 +324,16 @@ class ActivateReloadTests(unittest.TestCase):
 
 
 class PoolVerifyCliTests(unittest.TestCase):
+    def test_negative_budget_is_rejected_by_cli(self):
+        module = load_script("harvest.py")
+        with tempfile.TemporaryDirectory() as directory, \
+                mock.patch("sys.argv", ["harvest.py", "--dir", directory,
+                                        "--pool-verify-budget", "-1"]), \
+                mock.patch("sys.stderr", new_callable=io.StringIO) as stderr, \
+                mock.patch.object(module, "run"), self.assertRaises(SystemExit) as error:
+            module.main()
+        self.assertEqual(error.exception.code, 2)
+        self.assertIn("--pool-verify-budget must be >= 0", stderr.getvalue())
     def test_no_pool_verify_flag_updates_global(self):
         module = load_script("harvest.py")
         with unittest.mock.patch("sys.argv", ["harvest.py", "--no-ur",
@@ -254,6 +342,7 @@ class PoolVerifyCliTests(unittest.TestCase):
                 unittest.mock.patch.object(module, "run", return_value=0):
             self.assertEqual(module.main(), 0)
         self.assertFalse(module.POOL_VERIFY)
+        self.assertEqual(module.POOL_VERIFY_BUDGET, 300)
 
 
 if __name__ == "__main__":
