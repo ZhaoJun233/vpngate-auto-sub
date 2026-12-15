@@ -152,7 +152,7 @@ description: 把 VPN Gate 公开志愿者节点搭成可长期用的日韩家宽
 2. 逐个用真 OpenVPN 实测存活（并发，单个 25 秒超时）＋ ip-api 验 hosting/proxy
 3. 入池条件：实测存活且 hosting=false；proxy=false 优先，其次按累计判活次数（state 文件累积）排序——池子是养出来的，老节点越测越靠前
 4. 拼分组：每国优选（`优选-JP`/`优选-KR`，url-test）→ 每国自动切换（fallback，优选全灭才落备胎组）→ 总自动切换（fallback，日优先、韩次之、全灭 REJECT）；备胎组（url-test）装 public-vpn 段＋机房备胎。单国运行时分组名退回旧版（优选/自动切换/钉死）
-5. 钉死节点按国家各一个、单独处理：只在判死/下线/生产路径不通时才换人，换人时日志写大写 `PINNED SWITCH [JP]: 旧IP -> 新IP, reason: ...`；平时排序变化绝不动它。钉人选要先过一遍 Mihomo 自身的生产路径实测（出口须为本国住宅 IP）。旧版单钉状态（`pinned`）首跑自动迁移到 `pinned_by_country`，日本钉死密码文件与端口不变，老客户端不用重导入
+5. 每国钉死一个节点，默认只在判死、下线或生产路径不通时换人。加 `--risk-scoring` 会把入池节点和当前钉死的 IP 发给评分源，初选和换钉优先低风险，优选池排序不变。按默认阈值，活钉死风险 ≥70、候选 ≤30 且低至少 40 分才考虑换人。候选须通过 Mihomo 生产路径实测，最多试 6 个符合阈值的候选，都不通就回测原钉：原钉通则保留，原钉也不通则按生产路径判死、再试其余候选。换钉记入 `PINNED SWITCH` 日志，风险换钉的原因形如 `risk:94->28`。旧版单钉状态（`pinned`）首跑自动迁移到 `pinned_by_country`，日本钉死密码文件与端口不变，老客户端不用重导入
 6. 新配置先过 `mihomo -t` 校验才替换并重启；校验失败或重启后服务没起来，自动回滚旧配置
 7. 安全纪律（别拆）：节点配置来自志愿者提交的公开清单、按不可信输入处理——测活前 `harvest.py` 会剔除能执行命令/改路由/读本地文件的危险指令（`script-security`、`up`、`plugin`、`management` 等），openvpn 调用强制 `--script-security 0`；清单只走 HTTPS 拉取、无明文兜底。自己改脚本时这两条不许去掉，收割器通常以 root 跑 cron
 
@@ -430,12 +430,16 @@ python3 scripts/deploy_worker.py [--domain front.example.com] [--name vpngate-fr
 python3 scripts/harvest.py --dir <工作目录> --mihomo <mihomo 二进制路径> \
   --service <systemd 服务名> --public-host <公网 IP 或域名> \
   [--country JP,KR] [--ss-port 443] [--pin-port 2053] [--pin-ports 2053,2054] [--top-n 8] \
+  [--risk-scoring] [--risk-url-template 'https://ip.xbuding.com/ip/{ip}'] [--risk-cache-ttl 10800] \
+  [--risk-pin-min 70] [--risk-candidate-max 30] [--risk-switch-gap 40] [--risk-unknown-score 60] \
   [--concurrency 4] [--test-timeout 25] [--ss-password <密码>] \
   [--pin-password <密码>] [--no-restart] [--ur-proxy-file <0600文件>] [--ur-port 2055] [--no-ur]
 ```
 
 - 工作目录里维护：`config.yaml`（生产配置）、`harvest_state.json`（判活账本＋`pinned_by_country` 每国钉死记录）、`harvest.log`、`sspass.txt` / `sspass-pinned.txt` / `sspass-pinned-kr.txt`（密码，0600）、`client.yaml` / `client-pinned-jp.yaml` / `client-pinned-kr.yaml`（交付给使用者的客户端配置）
 - `--country` 默认 `JP,KR` 双池；`--pin-port` 是第一国钉死端口、其余国家连续顺延（JP 2053、KR 2054），`--pin-ports` 显式逐国指定；`--pin-password` 只管第一国，其余国家密码文件自动生成
+- **`--risk-scoring` 默认关闭**。开启后，收割器会经 HTTPS 把入池节点和当前钉死的 IP 发给评分源（默认 `ip.xbuding.com`）。自定义 `--risk-url-template` 须在路径或查询参数中含 `{ip}`，响应须含 `Risk: NN%`。成功结果存入 `harvest_state.json` 的 `risk_cache`，`--risk-cache-ttl` 默认 10800 秒（3 小时，设 0 每轮重查），7 天清理，失败不缓存
+- `--risk-pin-min` 设原钉风险下限（70），`--risk-candidate-max` 设候选上限（30），`--risk-switch-gap` 设最小降幅（40）。未知分只按 `--risk-unknown-score`（60）参与排序，不触发风险换钉。同分沿用入池次序，四项均取 0–100 的整数
 - 密码不给参数时：有文件读文件，没有就随机生成并存为 `0600`；客户端配置文件同为 `0600`，脚本不把密码或链接写入日志
 - UR 兜底：默认读 `<dir>/ur-proxy.txt`（存在即启用，0600），`--ur-proxy-file` 指定、`--no-ur` 关闭；每轮验出口纯净度，`hosting=true` 本轮丢弃；UR 入口默认 2055（`--ur-port`），客户端 `client-ur.yaml`、密码 `sspass-ur.txt`
 - `--no-restart`：只校验＋换配置，不动服务（非 systemd 环境用，形态五容器内必加，重启 Mihomo 由入口脚本做）

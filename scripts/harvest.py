@@ -31,11 +31,16 @@ Every run rebuilds the gateway's Mihomo config from live-tested nodes:
 Pinned entry (fail-closed): one node is pinned in the state file. The
 pinned listener's `proxy` field points directly at that single node name
 (no group in between), so if the node dies the entry refuses traffic
-instead of silently moving to another IP. The pin changes ONLY when the
-pinned node is judged dead (connection-test failure, delisting, or
-failing the production-path check); every change is logged as a
-`PINNED SWITCH: old -> new, reason: ...` line. Ranking changes alone
-never move the pin.
+instead of silently moving to another IP. By default the pin changes
+only on connection-test failure, delisting or production-path failure.
+Every change is logged as a `PINNED SWITCH: old -> new, reason: ...`
+line. Ranking changes alone never move the pin.
+
+Optional --risk-scoring sends admitted and pinned IPs to the configured
+HTTPS service. Lower risk ranks first for pinning only. A live pin can
+switch at risk >=70 to a verified candidate at <=30 with a drop of at
+least 40 points (all thresholds configurable). Unknown scores rank as
+60 and cannot trigger a switch.
 
 "Dead" is judged on the production path too: a node can pass the
 reference-openvpn test yet fail under Mihomo's own OpenVPN stack, so pin
@@ -61,8 +66,10 @@ Typical cron (every 30 minutes, flock against overlap):
 """
 import argparse
 import base64
+import ipaddress
 import json
 import os
+import re
 import secrets
 import shutil
 import subprocess
@@ -70,6 +77,8 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.parse
+import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -85,6 +94,13 @@ PIN_PORTS = {}  # country -> port, filled by main()
 TOP_N = 8
 CONCURRENCY = 4
 TEST_TIMEOUT = 25
+RISK_SCORING = False
+RISK_URL_TEMPLATE = "https://ip.xbuding.com/ip/{ip}"
+RISK_CACHE_TTL = 10800
+RISK_PIN_MIN = 70
+RISK_CANDIDATE_MAX = 30
+RISK_SWITCH_GAP = 40
+RISK_UNKNOWN_SCORE = 60
 SS_PORT = 443
 PIN_PORT = 2053
 PUBLIC_HOST = "YOUR_SERVER_ADDRESS"
@@ -770,6 +786,84 @@ def activate():
     return False
 
 
+def _fetch_risk(ip):
+    """Return a 0..100 risk score or None on any lookup failure."""
+    try:
+        address = str(ipaddress.ip_address(ip))
+        url = RISK_URL_TEMPLATE.replace("{ip}", urllib.parse.quote(address, safe=""))
+        limit = 512 * 1024
+        # curl UA: the default scoring service answers plain-text pages to
+        # curl; a bare Python UA is more likely to meet a bot wall.
+        req = urllib.request.Request(url, headers={"User-Agent": "curl/8.0"})
+        with urllib.request.urlopen(req, timeout=8) as response:
+            body = response.read(limit + 1)
+        if len(body) > limit:
+            return None
+        match = re.search(rb"\bRisk:\s*([0-9]{1,3})%", body)
+        if match:
+            score = int(match.group(1))
+            if score <= 100:
+                return score
+    except Exception:
+        return None
+    return None
+
+
+def risk_scores(state, ips):
+    """Refresh missing scores and discard malformed or week-old entries."""
+    now = time.time()
+    cache = state.get("risk_cache")
+    if not isinstance(cache, dict):
+        cache = {}
+    for ip, entry in list(cache.items()):
+        if isinstance(entry, dict):
+            risk, at = entry.get("risk"), entry.get("at")
+            if (type(risk) is int and 0 <= risk <= 100
+                    and type(at) in (int, float) and now - 7 * 86400 < at <= now):
+                continue
+        del cache[ip]
+    state["risk_cache"] = cache
+
+    scores = dict.fromkeys(ips)
+    pending = []
+    for ip in scores:
+        if ip in cache and now - cache[ip]["at"] < RISK_CACHE_TTL:
+            scores[ip] = cache[ip]["risk"]
+        else:
+            pending.append(ip)
+    if pending:
+        with ThreadPoolExecutor(max_workers=4) as ex:
+            for ip, score in zip(pending, ex.map(_fetch_risk, pending)):
+                scores[ip] = score
+                if score is not None:
+                    cache[ip] = {"risk": score, "at": now}
+    return scores
+
+
+def _pin_risks(state, country, admitted, pinned):
+    if not RISK_SCORING:
+        return {}
+    ips = [item[3]["IP"] for item in admitted]
+    if pinned:
+        ips.append(pinned["ip"])
+    scores = risk_scores(state, ips)
+    log("risk scores [%s]: %s" % (country, ", ".join(
+        "%s=%s" % (ip, score if score is not None else "?")
+        for ip, score in scores.items())))
+    return scores
+
+
+def _verified_pin(candidates, country):
+    for item in candidates:
+        ok_gw = mihomo_path_test(item[3], country)
+        log("pin gw-path test [%s] %s (%s): %s"
+            % (country, item[3]["HostName"], item[3]["IP"],
+               "PASS" if ok_gw else "FAIL"))
+        if ok_gw:
+            return item
+    return None
+
+
 # ---------------- main harvest ----------------
 
 def harvest_country(raw, country, state):
@@ -779,9 +873,11 @@ def harvest_country(raw, country, state):
     cand = [x for x in rows
             if not x[3]["HostName"].startswith("public-vpn")]
     cand_rows = {x[3]["IP"]: x for x in cand}
+    pinned = state.get("pinned_by_country", {}).get(country)
     log("candidates: %d %s non-public nodes (of %d total)"
         % (len(cand), country, len(rows)))
     if not cand:
+        _pin_risks(state, country, [], pinned)
         log("ERROR: %s no candidates" % country)
         return None
 
@@ -855,8 +951,15 @@ def harvest_country(raw, country, state):
         "unknown-verdict alive (demoted, pin-ineligible): %d"
         % (ip_pass, len(admitted), len(unknown_alive)))
 
-    # --- pinned target: switch ONLY when dead/delisted ---
-    pinned = state.get("pinned_by_country", {}).get(country)
+    scores = _pin_risks(state, country, admitted, pinned)
+    pin_order = admitted
+    if scores:
+        def _risk_key(item):
+            score = scores[item[3]["IP"]]
+            return score if score is not None else RISK_UNKNOWN_SCORE
+
+        pin_order = sorted(admitted, key=_risk_key)
+
     switch_reason = None
     if pinned:
         pip = pinned["ip"]
@@ -874,7 +977,7 @@ def harvest_country(raw, country, state):
     if pinned and switch_reason is None:
         pin_cands.append(cand_rows[pinned["ip"]])
         seen_ips.add(pinned["ip"])
-    for x in admitted:
+    for x in pin_order:
         if x[3]["IP"] not in seen_ips:
             pin_cands.append(x)
             seen_ips.add(x[3]["IP"])
@@ -883,14 +986,30 @@ def harvest_country(raw, country, state):
         return None
 
     chosen_pin = None
-    for item in pin_cands[:4]:
-        ok_gw = mihomo_path_test(item[3], country)
-        log("pin gw-path test [%s] %s (%s): %s"
-            % (country, item[3]["HostName"], item[3]["IP"],
-               "PASS" if ok_gw else "FAIL"))
-        if ok_gw:
-            chosen_pin = item
-            break
+    pin_risk = scores.get(pinned["ip"]) if switch_reason is None else None
+    if pin_risk is not None and pin_risk >= RISK_PIN_MIN:
+        clean = []
+        for item in pin_cands[1:]:
+            risk = scores[item[3]["IP"]]
+            if (risk is not None and risk <= RISK_CANDIDATE_MAX
+                    and pin_risk - risk >= RISK_SWITCH_GAP):
+                clean.append(item)
+        if clean:
+            chosen_pin = _verified_pin(clean[:6], country)
+            if chosen_pin is not None:
+                switch_reason = "risk:%d->%d" % (pin_risk, scores[chosen_pin[3]["IP"]])
+            else:
+                log("risk switch aborted [%s]: no clean candidate passed gw-path, "
+                    "rechecking original pin" % country)
+                # Original pin first: if it still passes it is kept and no
+                # dirtier node is tried. Only if it also fails the
+                # production path (judged dead, as upstream) do the
+                # remaining untried candidates get their turn.
+                tried = {x[3]["IP"] for x in clean[:6]}
+                pin_cands = pin_cands[:1] + [x for x in pin_cands[1:]
+                                             if x[3]["IP"] not in tried]
+    if chosen_pin is None:
+        chosen_pin = _verified_pin(pin_cands[:4], country)
     if chosen_pin is None:
         log("ERROR: no candidate passed the gw-path test")
         return None
@@ -1098,6 +1217,8 @@ def main():
     global MIHOMO, SERVICE, COUNTRIES, TOP_N, CONCURRENCY, TEST_TIMEOUT
     global SS_PORT, PIN_PORT, PIN_PORTS, PUBLIC_HOST, NO_RESTART
     global UR_URL, UR_PORT
+    global RISK_SCORING, RISK_URL_TEMPLATE, RISK_CACHE_TTL, RISK_PIN_MIN
+    global RISK_CANDIDATE_MAX, RISK_SWITCH_GAP, RISK_UNKNOWN_SCORE
     ap = argparse.ArgumentParser(
         description="Harvest-tested VPN Gate pool builder for a Mihomo "
                     "gateway (see ../SKILL.md).")
@@ -1152,6 +1273,20 @@ def main():
                     help="parallel OpenVPN tests (default: 4)")
     ap.add_argument("--test-timeout", type=int, default=25,
                     help="per-node OpenVPN test timeout, seconds (default: 25)")
+    ap.add_argument("--risk-scoring", action="store_true",
+                    help="send admitted and pinned IPs for risk scoring (default: off)")
+    ap.add_argument("--risk-url-template", default="https://ip.xbuding.com/ip/{ip}",
+                    help="HTTPS risk lookup URL containing {ip} (default: %(default)s)")
+    ap.add_argument("--risk-cache-ttl", type=int, default=10800,
+                    help="risk score cache lifetime in seconds (default: 10800)")
+    ap.add_argument("--risk-pin-min", type=int, default=70,
+                    help="minimum live pin risk for switching (default: 70)")
+    ap.add_argument("--risk-candidate-max", type=int, default=30,
+                    help="maximum replacement risk for a live pin (default: 30)")
+    ap.add_argument("--risk-switch-gap", type=int, default=40,
+                    help="minimum risk reduction for switching (default: 40)")
+    ap.add_argument("--risk-unknown-score", type=int, default=60,
+                    help="sort unknown risks at this score (default: 60)")
     args = ap.parse_args()
     if args.top_n < 1:
         ap.error("--top-n must be >= 1")
@@ -1167,6 +1302,19 @@ def main():
             except ValueError as e:
                 log("ERROR: %s" % e)
                 return 1
+    try:
+        template = urllib.parse.urlsplit(args.risk_url_template)
+    except ValueError as exc:
+        ap.error("invalid --risk-url-template: %s" % exc)
+    if (template.scheme != "https" or not template.hostname or "{ip}" in template.netloc
+            or ("{ip}" not in template.path and "{ip}" not in template.query)):
+        ap.error("--risk-url-template must be HTTPS with {ip} in the path or query")
+    if args.risk_cache_ttl < 0:
+        ap.error("--risk-cache-ttl must be >= 0")
+    for option in ("risk_pin_min", "risk_candidate_max", "risk_switch_gap",
+                   "risk_unknown_score"):
+        if not 0 <= getattr(args, option) <= 100:
+            ap.error("--%s must be in 0..100" % option.replace("_", "-"))
 
     DIR = os.path.abspath(args.dir)
     os.makedirs(DIR, exist_ok=True)
@@ -1184,6 +1332,13 @@ def main():
     TOP_N = args.top_n
     CONCURRENCY = args.concurrency
     TEST_TIMEOUT = args.test_timeout
+    RISK_SCORING = args.risk_scoring
+    RISK_URL_TEMPLATE = args.risk_url_template
+    RISK_CACHE_TTL = args.risk_cache_ttl
+    RISK_PIN_MIN = args.risk_pin_min
+    RISK_CANDIDATE_MAX = args.risk_candidate_max
+    RISK_SWITCH_GAP = args.risk_switch_gap
+    RISK_UNKNOWN_SCORE = args.risk_unknown_score
     SS_PORT = args.ss_port
     PIN_PORT = args.pin_port
     if args.pin_ports:
