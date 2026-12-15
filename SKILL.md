@@ -18,7 +18,8 @@ description: 把 VPN Gate 公开志愿者节点搭成可长期用的日韩家宽
 
 - **这是什么**：说明 + Python 脚本 + 配置模板，把 VPN Gate 公开志愿者节点搭成使用者自己设备用的日韩家宽出口。仓库无节点数据、无现成订阅、无我们的服务器、无遥测回传；一切跑在使用者自己的机器 / Cloudflare 账号上。
 - **下载 Mihomo 二进制**：代理内核，技能包不能内嵌第三方二进制。只从 `github.com/MetaCubeX/mihomo` releases 取，解压前 `sha256sum` 核对 release 页的 SHA-256 digest。仓库里没有 `curl | sh`。
-- **systemd 服务 / cron**（网关形态）：志愿者节点说死就死，池子每约 30 分钟重收割、网关重启自恢复。只在本机跑使用者自己的 Mihomo 与配置。
+- **systemd 服务 / cron**（网关形态）：志愿者节点说死就死，池子每约 30 分钟重收割；配置未变不重启，池/钉死变化优先热重载，只有 restart-only 变化或热重载失败才重启。只在本机跑使用者自己的 Mihomo 与配置。
+- **Mihomo controller**：网关配置只监听 `127.0.0.1:9090`，无 secret，供本机/容器内 entrypoint 热重载；本机或容器内进程可调用该 API，绝不可把 9090 发布到外部。
 - **生成密码**：网关各入口（自动池＋每国钉死）防陌生人白用。首跑本地随机生成、存 `0600`；密码与链接写入权限为 `0600` 的本地文件，不写入日志。
 - **部署 Cloudflare Worker**（形态四）：用使用者自己的 token 部署到使用者自己的账号当前置；Worker 只转发字节不记录流量（`templates/worker-front.js` 约百行可读）。
 - **流量经志愿者节点**：产品本身。节点运营者能看到目标 IP，与任何 VPN 服务商相同；正常流量已有 TLS。我们不运营不监控节点，只测活。
@@ -150,10 +151,10 @@ description: 把 VPN Gate 公开志愿者节点搭成可长期用的日韩家宽
 
 1. 拉全量清单，逐国取全部非 public-vpn 节点为候选（默认 JP,KR 两国各收割一轮，一国无池时另一国照常出配置并在日志告警）
 2. 逐个用真 OpenVPN 实测存活（并发，单个 25 秒超时）＋ ip-api 验 hosting/proxy
-3. 入池条件：实测存活且 hosting=false；proxy=false 优先，其次按累计判活次数（state 文件累积）排序——池子是养出来的，老节点越测越靠前
+3. 入池条件：实测存活且 hosting=false；proxy=false 优先，其次按累计判活次数（state 文件累积）排序。admitted 与 unknown_alive 两层各自有 TCP 时只留 TCP，proto 缺失或解析异常按非 TCP；层内无 TCP 时整层保留，避免池子被清零
 4. 拼分组：每国优选（`优选-JP`/`优选-KR`，url-test）→ 每国自动切换（fallback，优选全灭才落备胎组）→ 总自动切换（fallback，日优先、韩次之、全灭 REJECT）；备胎组（url-test）装 public-vpn 段＋机房备胎。单国运行时分组名退回旧版（优选/自动切换/钉死）
-5. 每国钉死一个节点，默认只在判死、下线或生产路径不通时换人。加 `--risk-scoring` 会把入池节点和当前钉死的 IP 发给评分源，初选和换钉优先低风险，优选池排序不变。按默认阈值，活钉死风险 ≥70、候选 ≤30 且低至少 40 分才考虑换人。候选须通过 Mihomo 生产路径实测，最多试 6 个符合阈值的候选，都不通就回测原钉：原钉通则保留，原钉也不通则按生产路径判死、再试其余候选。换钉记入 `PINNED SWITCH` 日志，风险换钉的原因形如 `risk:94->28`。旧版单钉状态（`pinned`）首跑自动迁移到 `pinned_by_country`，日本钉死密码文件与端口不变，老客户端不用重导入
-6. 新配置先过 `mihomo -t` 校验才替换并重启；校验失败或重启后服务没起来，自动回滚旧配置
+5. 每国钉死一个节点，默认只在判死、下线或生产路径不通时换人。pin 的 Mihomo 数据面验证需两次出口成功，最多 3 次尝试、间隔 3 秒；一次会话成功的节点可能重拨黑洞，不能只凭一次放行。加 `--risk-scoring` 会把入池节点和当前钉死的 IP 发给评分源，初选和换钉优先低风险，优选池排序不变。按默认阈值，活钉死风险 ≥70、候选 ≤30 且低至少 40 分才考虑换人。候选须通过 Mihomo 生产路径实测，最多试 6 个符合阈值的候选，都不通就回测原钉：原钉通则保留，原钉也不通则按生产路径判死、再试其余候选。换钉记入 `PINNED SWITCH` 日志，风险换钉的原因形如 `risk:94->28`。旧版单钉状态（`pinned`）首跑自动迁移到 `pinned_by_country`，日本钉死密码文件与端口不变，老客户端不用重导入
+6. 池默认逐个做数据面验证，达到 TOP_N 个通过或测过 TOP_N+6 个即止；pin 已验证直接入池不重复测。通过少于 3 个时用未测 admitted 回填，达到 3 个后用 unknown demoted 补位；每个节点启动临时 Mihomo，双国每轮可能多花数分钟。`--no-pool-verify` 关闭这层验证。新配置先过 `mihomo -t` 校验才替换；网关配置未变不重启，池/钉死变化通过 loopback controller 热重载，restart-only 段变化或热重载失败才重启，日志缺键不能改变已激活结果
 7. 安全纪律（别拆）：节点配置来自志愿者提交的公开清单、按不可信输入处理——测活前 `harvest.py` 会剔除能执行命令/改路由/读本地文件的危险指令（`script-security`、`up`、`plugin`、`management` 等），openvpn 调用强制 `--script-security 0`；清单只走 HTTPS 拉取、无明文兜底。自己改脚本时这两条不许去掉，收割器通常以 root 跑 cron
 
 ### 入口的分工（双池三个入口）
@@ -221,7 +222,7 @@ description: 把 VPN Gate 公开志愿者节点搭成可长期用的日韩家宽
 | | 形态二：裸机网关 | 形态五：Docker 网关 |
 |---|---|---|
 | 宿主机改动 | 装 python3/openvpn/curl、建 systemd 服务、写 cron | 只装 Docker 本身（已有则零改动） |
-| 进程管理 | systemd 拉 Mihomo，cron 跑收割，收割器自己重启服务 | 容器入口脚本循环：收割（`--no-restart`）→ 重启容器内 Mihomo；容器靠 `restart: unless-stopped` 保活 |
+| 进程管理 | systemd 拉 Mihomo，cron 跑收割；配置未变不重启，池/钉死变化优先 controller 热重载，restart-only 变化或失败才重启 | 容器入口脚本循环：收割（`--no-restart`）→ 哈希比较，池/钉死变化 controller 热重载，必要时重启 Mihomo；容器靠 `restart: unless-stopped` 保活 |
 | 迁移/卸载 | 手动搬 `/opt/vpngate-gw` 并重建服务 | 搬数据卷＋compose 文件；卸载删容器和卷 |
 | 性能 | 裸机直跑 | 容器网络多一层 NAT 转发，个人用量无感；CPU/内存开销与裸机基本相同 |
 | 额外要求 | 无 | `NET_ADMIN`＋`/dev/net/tun`、容器 DNS 必须显式指定（见下） |
@@ -241,11 +242,22 @@ description: 把 VPN Gate 公开志愿者节点搭成可长期用的日韩家宽
    RUN chmod +x /opt/vpngate-gw/mihomo /opt/vpngate-gw/entrypoint.sh
    ENTRYPOINT ["/opt/vpngate-gw/entrypoint.sh"]
    ```
-2. 写 `entrypoint.sh`（容器内没有 systemd，收割与重启 Mihomo 都靠它循环）：
+   Debian bookworm-slim 的 `coreutils` 提供 `sha256sum`，无需单独安装；`curl` 用于数据面验证和 controller API。
+2. 写 `entrypoint.sh`（启动先沿用旧配置开门，再收割；哈希比对决定不动/热重载/重启，另带每分钟 watchdog 防优选粘死节点）：
    ```sh
    #!/bin/sh
    set -u
    DIR=/data
+   API=http://127.0.0.1:9090
+   MIHOMO_PID=""
+   LOADED_HASH=""
+   # Copy of the config the running Mihomo actually loaded (0600: it
+   # carries listener passwords, like config.yaml itself). Used to tell
+   # a hot-reloadable change (pool/pin churn) from one that needs a
+   # process restart (listener or controller changes are not applied
+   # by a non-forced API reload), and as a rollback if a restart dies.
+   LOADED_CFG="$DIR/.loaded-config.yaml"
+
    harvest() {
      flock -n /run/vpngate-harvest.lock python3 /opt/vpngate-gw/harvest.py \
        --dir "$DIR" --mihomo /opt/vpngate-gw/mihomo --no-restart \
@@ -253,23 +265,269 @@ description: 把 VPN Gate 公开志愿者节点搭成可长期用的日韩家宽
        --country "${COUNTRY:-JP,KR}" \
        --ss-port "${SS_PORT:-443}" --pin-port "${PIN_PORT:-2053}"
    }
-   harvest
-   while [ ! -f "$DIR/config.yaml" ]; do
-     echo "no config yet, retry harvest in 60s" >&2
-     sleep 60; harvest
-   done
-   /opt/vpngate-gw/mihomo -d "$DIR" -f "$DIR/config.yaml" &
-   MIHOMO_PID=$!
-   trap 'kill "$MIHOMO_PID" 2>/dev/null; exit 0' TERM INT
-   while sleep 1800; do
-     if harvest; then
-       kill "$MIHOMO_PID" 2>/dev/null; wait "$MIHOMO_PID" 2>/dev/null
-       /opt/vpngate-gw/mihomo -d "$DIR" -f "$DIR/config.yaml" &
-       MIHOMO_PID=$!
+
+   config_hash() {
+     sha256sum "$DIR/config.yaml" 2>/dev/null | cut -d' ' -f1
+   }
+
+   mark_loaded() {
+     LOADED_HASH=$(config_hash)
+     cp "$DIR/config.yaml" "$LOADED_CFG" 2>/dev/null
+     chmod 600 "$LOADED_CFG" 2>/dev/null
+   }
+
+   start_mihomo() {
+     # Does not mark_loaded: callers do that once the process is known
+     # alive, so LOADED_CFG always holds a config that actually ran.
+     /opt/vpngate-gw/mihomo -d "$DIR" -f "$DIR/config.yaml" &
+     MIHOMO_PID=$!
+   }
+
+   mihomo_alive() {
+     # kill -0 alone is not enough: a crashed Mihomo stays a zombie child
+     # of this shell until waited on, and kill -0 succeeds on zombies.
+     [ -n "$MIHOMO_PID" ] && kill -0 "$MIHOMO_PID" 2>/dev/null || return 1
+     state=$(cut -d' ' -f3 "/proc/$MIHOMO_PID/stat" 2>/dev/null)
+     [ -n "$state" ] && [ "$state" != "Z" ]
+   }
+
+   # Start Mihomo and only mark the config loaded once the process is
+   # verified alive; if it dies on this config, roll back to the last
+   # config that actually ran (harvest validates with mihomo -t, so this
+   # is a last resort) and verify that one too before marking.
+   start_verified() {
+     start_mihomo
+     sleep 2
+     if mihomo_alive; then
+       mark_loaded
+       return 0
      fi
+     wait "$MIHOMO_PID" 2>/dev/null
+     if [ -f "$LOADED_CFG" ] && ! cmp -s "$LOADED_CFG" "$DIR/config.yaml"; then
+       echo "mihomo died on new config, rolling back to loaded config" >&2
+       cp "$LOADED_CFG" "$DIR/config.yaml"
+       start_mihomo
+       sleep 2
+       if mihomo_alive; then
+         mark_loaded
+         return 0
+       fi
+       wait "$MIHOMO_PID" 2>/dev/null
+     fi
+     echo "mihomo failed to start" >&2
+     return 1
+   }
+
+   restart_mihomo() {
+     echo "restarting mihomo" >&2
+     if [ -n "$MIHOMO_PID" ]; then
+       kill "$MIHOMO_PID" 2>/dev/null
+       wait "$MIHOMO_PID" 2>/dev/null
+     fi
+     start_verified
+   }
+
+   # Sections a non-forced API reload does not re-apply: the listeners
+   # (ports/passwords/proxy targets) and the top-level socket settings.
+   # If any of those changed, only a restart picks the change up.
+   restart_only_part() {
+     { grep -E '^(mixed-port|allow-lan|mode|log-level|ipv6|external-controller):' "$1"
+       sed -n '/^listeners:/,$p' "$1"
+     } 2>/dev/null
+   }
+
+   hot_reload() {
+     code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 \
+       -X PUT "$API/configs" -H 'Content-Type: application/json' \
+       -d "{\"path\":\"$DIR/config.yaml\"}" 2>/dev/null) || code=000
+     [ "$code" = "204" ] || return 1
+     mihomo_alive || return 1
+     code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 \
+       "$API/version" 2>/dev/null) || code=000
+     [ "$code" = "200" ]
+   }
+
+   apply_config() {
+     new_hash=$(config_hash)
+     if ! mihomo_alive; then
+       echo "mihomo not running, starting it" >&2
+       start_verified
+       return
+     fi
+     if [ -n "$new_hash" ] && [ "$new_hash" = "$LOADED_HASH" ]; then
+       echo "config unchanged, mihomo untouched" >&2
+       return
+     fi
+     if [ -f "$LOADED_CFG" ] \
+        && [ "$(restart_only_part "$LOADED_CFG")" != \
+             "$(restart_only_part "$DIR/config.yaml")" ]; then
+       echo "listener/controller settings changed, restart required" >&2
+       restart_mihomo
+       return
+     fi
+     if hot_reload; then
+       mark_loaded
+       echo "config hot-reloaded via API, existing connections kept" >&2
+     else
+       echo "hot reload failed, falling back to restart" >&2
+       restart_mihomo
+     fi
+   }
+
+   # Between harvests the fastest pool node can die while the url-test
+   # group's "now" stays stuck on it (fallback does not fail over either),
+   # black-holing the auto entry even though other pool nodes are alive.
+   # Probe through the mixed port once a minute; on failure force a group
+   # delay retest (a PUT /proxies/<group> only sets "fixed" and does not
+   # move "now" off the dead node), then re-probe. Persistent failure or
+   # a dead pin triggers an early harvest, at most once per 10 minutes.
+   watchdog_probe() {
+     code=$(curl -s -o /dev/null --max-time 8 \
+       -x http://127.0.0.1:7890 -w '%{http_code}' \
+       https://www.google.com/generate_204 2>/dev/null) || code=000
+     [ "$code" = "204" ]
+   }
+
+   watchdog_api() {
+     python3 - "$API" "$1" <<'PY'
+   import json
+   import sys
+   from urllib.parse import quote
+   from urllib.request import Request, urlopen
+
+   api = sys.argv[1]
+   switch_preferred = sys.argv[2] == "1"
+
+   try:
+       with urlopen(api + "/proxies", timeout=5) as response:
+           proxies = json.load(response).get("proxies", {})
+   except Exception:
+       print("api_error")
+       raise SystemExit(1)
+
+   preferred_switched = False
+   if switch_preferred:
+       # Probe already failed; retest even if the alive flag lags.
+       # Covers both single-country groups and per-country suffixes.
+       for name in proxies:
+           if name.startswith("优选") or name.startswith("自动切换"):
+               try:
+                   with urlopen(
+                       api + "/group/" + quote(name, safe="") + "/delay"
+                       "?url=https%3A%2F%2F1.1.1.1%2Fcdn-cgi%2Ftrace"
+                       "&timeout=5000",
+                       timeout=8,
+                   ) as response:
+                       if 200 <= response.status < 300:
+                           preferred_switched = True
+               except Exception:
+                   pass
+
+   pinned_dead = any(
+       isinstance(group, dict)
+       and group_name.startswith("钉死")
+       and bool(group.get("now"))
+       and isinstance(proxies.get(group.get("now")), dict)
+       and proxies[group.get("now")].get("alive") is False
+       for group_name, group in proxies.items()
+   )
+
+   print("preferred_switched=%d pinned_dead=%d"
+         % (preferred_switched, pinned_dead))
+   PY
+   }
+
+   trap 'kill "$MIHOMO_PID" 2>/dev/null; exit 0' TERM INT
+
+   if [ -f "$DIR/config.yaml" ]; then
+     # Serve immediately on the previous config; the first harvest below
+     # refreshes it and apply_config hot-reloads (or restarts once if the
+     # old config predates the API controller). Waiting for a harvest
+     # before starting Mihomo would leave the gateway down for minutes
+     # on every container recreate.
+     start_verified
+   else
+     harvest
+     while [ ! -f "$DIR/config.yaml" ]; do
+       echo "no config yet, retry harvest in 60s" >&2
+       sleep 60; harvest
+     done
+     start_verified
+   fi
+
+   LAST_SCHEDULED_HARVEST=0
+   LAST_EARLY_HARVEST=0
+   HEALTH_FAILS=0
+   PINNED_DEAD_TICKS=0
+
+   while :; do
+     now=$(date +%s)
+     if [ "$LAST_SCHEDULED_HARVEST" -eq 0 ] \
+        || [ "$((now - LAST_SCHEDULED_HARVEST))" -ge 1800 ]; then
+       # Apply whatever config is on disk after the harvest, even if the
+       # harvest exited nonzero: the config may already have been swapped
+       # before a late failure, and the running Mihomo would otherwise
+       # keep dead nodes forever. The hash comparison in apply_config is
+       # what decides, not the exit code.
+       harvest || echo "harvest failed (rc=$?), applying config if it changed" >&2
+       apply_config
+       LAST_SCHEDULED_HARVEST=$(date +%s)
+     fi
+
+     probe_ok=0
+     watchdog_state=""
+     if watchdog_probe; then
+       probe_ok=1
+       watchdog_state=$(watchdog_api 0 2>/dev/null) || watchdog_state=""
+     else
+       echo "watchdog probe failed" >&2
+       watchdog_state=$(watchdog_api 1 2>/dev/null) || watchdog_state=""
+       case "$watchdog_state" in
+         *"preferred_switched=1"*)
+           echo "watchdog forced group delay retest" >&2
+           if watchdog_probe; then
+             probe_ok=1
+             echo "watchdog probe recovered" >&2
+           else
+             echo "watchdog probe still failed after switch" >&2
+           fi
+           ;;
+       esac
+     fi
+
+     if [ "$probe_ok" -eq 1 ]; then
+       HEALTH_FAILS=0
+     else
+       HEALTH_FAILS=$((HEALTH_FAILS + 1))
+     fi
+     case "$watchdog_state" in
+       *"pinned_dead=1"*)
+         PINNED_DEAD_TICKS=$((PINNED_DEAD_TICKS + 1))
+         ;;
+       *)
+         PINNED_DEAD_TICKS=0
+         ;;
+     esac
+
+     if [ "$HEALTH_FAILS" -ge 2 ] || [ "$PINNED_DEAD_TICKS" -ge 2 ]; then
+       now=$(date +%s)
+       if [ "$((now - LAST_EARLY_HARVEST))" -ge 600 ]; then
+         echo "watchdog triggering early harvest" >&2
+         LAST_EARLY_HARVEST=$now
+         harvest || echo "early harvest failed (rc=$?), applying config if it changed" >&2
+         apply_config
+         LAST_SCHEDULED_HARVEST=$(date +%s)
+         HEALTH_FAILS=0
+         PINNED_DEAD_TICKS=0
+       fi
+     fi
+
+     sleep 60
    done
    ```
-   - `--no-restart` 不能省：收割器默认调 systemctl 重启服务，容器里没有 systemd。加了它，收割只校验并换配置，重启 Mihomo 由入口脚本在收割成功后做；收割失败则旧 Mihomo 继续跑旧配置，不断线
+   - 收割退出状态不决定是否应用：入口脚本始终比较哈希；配置未变不动 Mihomo，池/钉死变化通过 controller `PUT /configs` 非 force 热重载并检查 `/version`，保留连接与监听。监听器、controller 等 restart-only 配置发生变化或热重载失败时才重启；重启后验证进程真活（排除僵尸）才标记已加载，死在新配置上自动回滚上一份已加载配置
+   - `/data/.loaded-config.yaml` 保存已加载配置副本（权限 `0600`），用于哈希判断和回滚；启动时先用已存在的 `config.yaml` 启动 Mihomo，再执行收割，不等收割完才开门
+   - watchdog：每 60 秒经 mixed 端口探一次 `generate_204`。收割间隔内最快节点失效时，优选 url-test 的 `now` 会粘在死节点不切换、fallback 也不 failover，池里明明有活节点却全断；探活失败时对优选/自动切换组强制 `GET /group/<组>/delay` 重测（`PUT /proxies/<组>` 只设 fixed、移不动 now），复探恢复即止。探活或钉死 dead 连续 2 个 tick 触发提前收割（最小间隔 600 秒，30 分钟定时收割不变）
    - 收割器把密码与客户端配置存进数据卷的 `sspass.txt` / `sspass-pinned.txt` / `sspass-pinned-kr.txt` 和 `client.yaml` / `client-pinned-jp.yaml` / `client-pinned-kr.yaml`（均为 `0600`）；容器日志只显示文件位置，不打印凭据
 3. 写 `docker-compose.yml`：
    ```yaml
@@ -358,7 +616,7 @@ docker run -d --name vpngate-gw --restart unless-stopped \
 | 二（网关） | 机器上的收割 cron，每 30 分钟 | 整池实测、换班、换钉判定、配置热替换 | 什么都不用管，手机端配置不变 |
 | 三（直连订阅） | 生成机上的 cron，每 3 小时 | 订阅文件覆盖同一托管地址 | 客户端开自动更新即可 |
 | 四（Worker 前置） | 家宽静态名单定期重生成后重新合并；Worker 本身不更新 | 家宽名单（半衰期约 1–2 周） | 名单过期时重跑生成＋合并（FRONT 与 dialer-proxy 要重加） |
-| 五（Docker 网关） | 容器入口脚本每 30 分钟收割并重启容器内 Mihomo | 整池实测、换班、换钉判定、配置热替换 | 什么都不用管，手机端配置不变；宿主机只保证 Docker 与容器活着 |
+| 五（Docker 网关） | 容器入口脚本每 30 分钟收割；哈希未变不动 Mihomo，池/钉死变化热重载，必要时才重启 | 整池实测、换班、换钉判定、配置热替换 | 什么都不用管，手机端配置不变；宿主机只保证 Docker 与容器活着 |
 
 ## 交付纪律（原样传达给使用者，不要删改）
 
@@ -389,12 +647,12 @@ docker run -d --name vpngate-gw --restart unless-stopped \
 | DNS 泄漏检测显示解析器不在日韩（在本地/机房） | 配置里的 `dns:` 段被删了或客户端开了 DNS 覆写。用模板/脚本重新生成配置导入；FlClash 等客户端若有「覆写 DNS」开关，关掉或按模板的 dns 段设置 |
 | 形态一：前置连不上/家宽节点全红，机场本身正常 | 多半是 UDP：机场节点不转发 UDP 而家宽池里混了 `proto: udp` 节点。生成时加 `--tcp-only` 重跑合并 |
 | Clash Verge 导入后不通，手机端同配置正常 | 查 Verge 内核版本（≥1.19.34）、Merge/Script 增强是否覆盖 dns/分组、是否误把合并文件当订阅导入。见「客户端：Clash Verge」节 |
-| 网关自动池/钉死入口用一会儿全断、重启就好 | 健康检查地址若是域名（旧版 gstatic）会与经分组的 DNS 死锁：节点死→DNS 断→健康检查解析不了→永远发现不了死节点。现行配置已改 IP 字面量 `https://1.1.1.1/cdn-cgi/trace`＋`expected-status: 200`＋180 秒＋`lazy: false`，旧配置重跑收割/重新生成即可 |
+| 网关自动池/钉死入口用一会儿全断、重启就好 | 网关侧使用 IP 字面量健康检查 `https://1.1.1.1/cdn-cgi/trace`、`expected-status: 200`、30 秒、`timeout: 3000` 和 `lazy: false`；死节点粘住的代价更高，30 秒检查可更快触发重拨，形态五另有 watchdog 强制组重测兜底。重跑收割应用新配置 |
 | 形态五：出口 IP 核对全失败 | 容器 DNS 没显式指定：compose 写 `dns: [1.1.1.1, 8.8.8.8]`（docker run 加 `--dns 1.1.1.1 --dns 8.8.8.8`），隧道起来后容器默认的局域网 DNS 不可达 |
 | 形态五：整池判死、一个节点都入不了池 | 先查 `cap_add: NET_ADMIN` 与 `/dev/net/tun` 设备给了没有——缺了 openvpn 测活建不了隧道；平台不给这两样就改走形态二或四 |
 | 形态五：容器在跑但手机连不上入口 | 查端口映射三处对齐：compose `ports` 左侧宿主机端口（含韩国钉死 2054）、环境变量 `SS_PORT`/`PIN_PORT`、云安全组放行端口；再看 `docker compose logs` 里 Mihomo 是否真起来了 |
 | 形态五：重建容器后密码变了、手机要重新导入 | 数据卷没挂或卷被删：`/data` 必须挂命名卷，密码与账本都在里面 |
-| 形态五：收割日志正常但出口一直是旧节点 | 入口脚本没在收割后重启 Mihomo，或收割漏加 `--no-restart` 在容器里调 systemctl 失败。照形态五的 entrypoint 示例改 |
+| 形态五：收割日志正常但出口一直是旧节点 | 检查 `config.yaml` 与 `.loaded-config.yaml` 哈希、controller `/version` 及 entrypoint 热重载日志；池/钉死变化应通过 loopback API 热重载，监听器等 restart-only 变化才重启 |
 | UR 兜底没生效/自动池全灭直接断 | 查 UR 文件在不在（订阅形态 `--ur-proxy-file`、网关 `<dir>/ur-proxy.txt`，0600）、URL 形状对不对；网关看 `harvest.log` 的 `UR exit check` 行，`hosting` 本轮会被丢弃，换地点重建代理 |
 | UR 入口连不上、日韩入口正常 | 2055 端口漏放行/漏映射，或 UR 免费额度当天用完（30 GiB/天，UTC 零点重置），或代理被删/闲置约 30 天被回收，去 ur.io Proxies 页确认还在 |
 | 出口突然变慢、IP 不是日韩 | 多半池全灭已降级切 UR（明示降级，属设计）。看日志池计数，池恢复后自动切回；注册登录别在这时做 |
@@ -433,7 +691,8 @@ python3 scripts/harvest.py --dir <工作目录> --mihomo <mihomo 二进制路径
   [--risk-scoring] [--risk-url-template 'https://ip.xbuding.com/ip/{ip}'] [--risk-cache-ttl 10800] \
   [--risk-pin-min 70] [--risk-candidate-max 30] [--risk-switch-gap 40] [--risk-unknown-score 60] \
   [--concurrency 4] [--test-timeout 25] [--ss-password <密码>] \
-  [--pin-password <密码>] [--no-restart] [--ur-proxy-file <0600文件>] [--ur-port 2055] [--no-ur]
+  [--pin-password <密码>] [--no-restart] [--no-pool-verify] \
+  [--ur-proxy-file <0600文件>] [--ur-port 2055] [--no-ur]
 ```
 
 - 工作目录里维护：`config.yaml`（生产配置）、`harvest_state.json`（判活账本＋`pinned_by_country` 每国钉死记录）、`harvest.log`、`sspass.txt` / `sspass-pinned.txt` / `sspass-pinned-kr.txt`（密码，0600）、`client.yaml` / `client-pinned-jp.yaml` / `client-pinned-kr.yaml`（交付给使用者的客户端配置）
@@ -443,4 +702,7 @@ python3 scripts/harvest.py --dir <工作目录> --mihomo <mihomo 二进制路径
 - 密码不给参数时：有文件读文件，没有就随机生成并存为 `0600`；客户端配置文件同为 `0600`，脚本不把密码或链接写入日志
 - UR 兜底：默认读 `<dir>/ur-proxy.txt`（存在即启用，0600），`--ur-proxy-file` 指定、`--no-ur` 关闭；每轮验出口纯净度，`hosting=true` 本轮丢弃；UR 入口默认 2055（`--ur-port`），客户端 `client-ur.yaml`、密码 `sspass-ur.txt`
 - `--no-restart`：只校验＋换配置，不动服务（非 systemd 环境用，形态五容器内必加，重启 Mihomo 由入口脚本做）
+- 默认优先 TCP：admitted 与 unknown 两层各自有 TCP 时过滤非 TCP；层内没有 TCP 则保留整层。pin 与池候选均需两次出口验证成功，最多尝试 3 次，间隔 3 秒；一次成功不能证明会话可重拨
+- 池数据面验证默认开启：按 admitted 顺序逐个启动临时 Mihomo 验证，直到凑满 TOP_N 或已测 TOP_N+6 个。验证通过少于 3 个时用未测 admitted 回填；达到 3 个后用未验证的 unknown demoted 补位。每个节点都启动临时 Mihomo 并执行双次出口请求，双国池每轮可能多花数分钟；`--no-pool-verify` 关闭验证并恢复 admitted+unknown 的旧顺序
+- 网关 url-test/fallback 检查间隔为 30 秒（url-test `tolerance: 50`，两组 `timeout: 3000`）；客户端订阅仍为 180 秒。controller 仅监听 `127.0.0.1:9090`、无 secret，供本机/容器内 entrypoint 热重载；本机进程可调用该 API，绝不可发布 9090 到外部
 - 依赖：python3、openvpn 二进制、Mihomo ≥ 1.19.34、curl（生产路径实测用）
