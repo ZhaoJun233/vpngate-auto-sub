@@ -39,6 +39,7 @@ class PinTests(unittest.TestCase):
         with mock.patch.object(harvest.bc, "parse_rows", return_value=rows), \
                 mock.patch.object(harvest.bc, "ip_check", return_value=(checks, False, 0)), \
                 mock.patch.object(harvest, "test_row", side_effect=test_row), \
+                mock.patch.object(harvest, "POOL_VERIFY", False), \
                 mock.patch.object(harvest, "proxy_block", return_value="block"), \
                 mock.patch.object(harvest, "mihomo_path_test",
                                   side_effect=lambda row, cc: row["IP"] not in failed) as path, \

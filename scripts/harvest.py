@@ -25,8 +25,12 @@ Every run rebuilds the gateway's Mihomo config from live-tested nodes:
      the whole preferred tier is down) -- plus a manual select group
   5. Shadowsocks listeners: one auto-pool entry (routes via the
      fallback group) plus one pinned entry PER COUNTRY (see below)
-  6. validate with `mihomo -t`; only then swap the config in and restart
-     the service; any failure keeps the previous config (rollback)
+  6. validate with `mihomo -t`; only then swap the config in. An
+     unchanged config leaves the running Mihomo alone; pool/pin churn
+     hot-reloads through the loopback controller where possible, and
+     only restart-only changes (listeners/controller) or a failed
+     reload restart the service; any failure keeps the previous
+     config (rollback)
 
 Pinned entry (fail-closed): one node is pinned in the state file. The
 pinned listener's `proxy` field points directly at that single node name
@@ -105,6 +109,7 @@ SS_PORT = 443
 PIN_PORT = 2053
 PUBLIC_HOST = "YOUR_SERVER_ADDRESS"
 NO_RESTART = False
+POOL_VERIFY = True
 UR_URL = None      # optional URnetwork fallback proxy URL (v0.5.0)
 UR_PORT = 2055     # UR-entry listener port when UR_URL is set
 
@@ -299,8 +304,7 @@ def proxy_block(name, r):
     p.append("    cipher: %s" % o["cipher"])
     # Only the node's own declared cipher: Mihomo 1.19.34 uses the
     # first data-ciphers entry, so listing GCM ahead of a CBC node's
-    # cipher handshakes fine but blackholes all data traffic
-    # (verified 2026-12-10: GCM-first = dial timeout, CBC = works).
+    # cipher handshakes fine but blackholes all data traffic.
     p.append("    data-ciphers: [%s]" % o["cipher"])
     p.append("    data-ciphers-fallback: %s" % o["cipher"])
     p.append("    auth: %s" % o["auth"])
@@ -344,8 +348,9 @@ def urltest_group(name, members, indent_list=True):
              "    type: url-test",
              "    url: \"https://1.1.1.1/cdn-cgi/trace\"",
              "    expected-status: 200",
-             "    interval: 180",
-             "    tolerance: 80",
+             "    interval: 30",
+             "    timeout: 3000",
+             "    tolerance: 50",
              "    lazy: false",
              "    proxies:"]
     lines += ["      - \"%s\"" % m for m in members]
@@ -357,7 +362,8 @@ def _fallback_group(name, members):
              "    type: fallback",
              "    url: \"https://1.1.1.1/cdn-cgi/trace\"",
              "    expected-status: 200",
-             "    interval: 180",
+             "    interval: 30",
+             "    timeout: 3000",
              "    lazy: false",
              "    proxies:"]
     lines += ["      - \"%s\"" % m for m in members]
@@ -406,7 +412,7 @@ def build_gateway_config(pref_by_country, backup_blocks, backup_names,
             continue
         # Pinned fallback with REJECT tail: truly fail-closed (only the
         # pinned node, never jumps IP, dead = reject not hard-dial),
-        # and the 180s IP-literal health check forces Mihomo to redial
+        # and the 30s IP-literal health check forces Mihomo to redial
         # after its OpenVPN outbound is dropped by the peer (EOF ~1min
         # in, issue #1) instead of staying dead until the next harvest.
         groups.append(_fallback_group("钉死" + _suffix(country), [pin_name]))
@@ -447,7 +453,9 @@ def build_gateway_config(pref_by_country, backup_blocks, backup_names,
                       "    password: \"%s\"" % ur_pw,
                       "    udp: false",
                       "    proxy: \"%s\"" % bc.UR_PROXY_NAME]
-    return ("mixed-port: 7890\nallow-lan: false\nmode: rule\n"
+    return ("mixed-port: 7890\nallow-lan: false\n"
+            "# loopback-only controller for the local entrypoint; never publish it\n"
+            "external-controller: 127.0.0.1:9090\nmode: rule\n"
             "log-level: info\nipv6: false\n" + GW_DNS + "\nproxies:\n"
             + "\n".join(pref_blocks_all + backup_blocks
                          + ([ur_block] if ur_block else []))
@@ -667,7 +675,8 @@ def mihomo_path_test(r, country):
                             stderr=subprocess.DEVNULL)
     try:
         time.sleep(2)
-        for _ in range(2):
+        successes = 0
+        for attempt in range(3):
             try:
                 # HTTPS on purpose: the request travels through the
                 # candidate node itself, and a plain-HTTP echo service
@@ -679,12 +688,22 @@ def mihomo_path_test(r, country):
                     capture_output=True, text=True, timeout=30)
                 seen = out.stdout.strip()
                 if seen == r["IP"]:
-                    return True
-                if seen:
-                    return _exit_ok(seen, country)
+                    passed = True
+                else:
+                    passed = bool(seen) and _exit_ok(seen, country)
+                if passed:
+                    successes += 1
+                    if successes == 2:
+                        return True
+                elif successes:
+                    # A one-session node can pass once and black-hole on
+                    # redial; never admit it on that single success.
+                    return False
             except Exception:
-                pass
-            time.sleep(2)
+                if successes:
+                    return False
+            if attempt < 2:
+                time.sleep(3)
         return False
     finally:
         try:
@@ -705,6 +724,51 @@ def _systemctl_restart():
     except Exception as e:
         log("WARN: systemctl restart failed/timed out: %s" % e)
         return False
+
+def _service_active():
+    try:
+        return subprocess.run(["systemctl", "is-active", "--quiet",
+                               SERVICE], timeout=30).returncode == 0
+    except Exception:
+        return False
+
+
+def _restart_only_part(text):
+    """Config sections a non-forced API reload does not re-apply:
+    top-level socket settings and the listeners block. If these differ
+    between old and new config, only a restart picks the change up."""
+    lines = []
+    in_listeners = False
+    for line in text.splitlines():
+        if line.startswith("listeners:"):
+            in_listeners = True
+        if in_listeners:
+            lines.append(line)
+        elif line.split(":", 1)[0] in ("mixed-port", "allow-lan", "mode",
+                                       "log-level", "ipv6",
+                                       "external-controller"):
+            lines.append(line)
+    return "\n".join(lines)
+
+
+def _hot_reload():
+    """Ask the running Mihomo (loopback controller) to reload CONFIG
+    without dropping existing connections or listeners."""
+    try:
+        body = json.dumps({"path": os.path.abspath(CONFIG),
+                           "force": False}).encode()
+        req = urllib.request.Request(
+            "http://127.0.0.1:9090/configs", data=body, method="PUT",
+            headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            if resp.status != 204:
+                return False
+        with urllib.request.urlopen("http://127.0.0.1:9090/version",
+                                    timeout=5) as resp:
+            return resp.status == 200
+    except Exception:
+        return False
+
 
 def _atomic_copy_private(src, dst):
     """Copy src onto dst atomically (same-dir temp + os.replace) at
@@ -730,8 +794,16 @@ def activate():
             % (r.stdout + r.stderr).strip()[:300])
         return False
     had_config = os.path.exists(CONFIG)
+    unchanged = False
+    restart_only_changed = True
     if had_config:
         try:
+            with open(CONFIG, "rb") as old_file, open(NEWCFG, "rb") as new_file:
+                old_bytes, new_bytes = old_file.read(), new_file.read()
+            unchanged = old_bytes == new_bytes
+            restart_only_changed = (
+                _restart_only_part(old_bytes.decode("utf-8", "replace"))
+                != _restart_only_part(new_bytes.decode("utf-8", "replace")))
             _atomic_copy_private(CONFIG, CONFIG + ".bak")
         except OSError as e:
             log("FAIL: cannot back up current config (%s); not swapping" % e)
@@ -745,13 +817,17 @@ def activate():
         log("OK: config validated and swapped (restart skipped by "
             "--no-restart; restart your supervisor yourself)")
         return True
+    if unchanged and _service_active():
+        log("OK: config unchanged; keeping active Mihomo process")
+        return True
+    if had_config and not unchanged and not restart_only_changed \
+            and _service_active() and _hot_reload():
+        log("OK: config hot-reloaded via loopback controller; "
+            "existing connections kept")
+        return True
     restarted = _systemctl_restart()
     time.sleep(3)
-    try:
-        active = subprocess.run(["systemctl", "is-active", "--quiet",
-                                 SERVICE], timeout=30).returncode == 0
-    except Exception:
-        active = False
+    active = _service_active()
     if restarted and active:
         log("OK: config refreshed, service active")
         return True
@@ -766,11 +842,7 @@ def activate():
         if not _systemctl_restart():
             log("FAIL: restored config but rollback restart failed")
         else:
-            try:
-                back = subprocess.run(["systemctl", "is-active", "--quiet",
-                                       SERVICE], timeout=30).returncode == 0
-            except Exception:
-                back = False
+            back = _service_active()
             log("rollback restart %s" % ("active" if back else
                                          "done but service not active"))
     else:
@@ -864,6 +936,84 @@ def _verified_pin(candidates, country):
     return None
 
 
+def _tcp_preferred(items, tier):
+    """Prefer TCP within a tier, but never empty a tier without TCP."""
+    tcp_items = []
+    for item in items:
+        try:
+            encoded = item[3].get("OpenVPN_ConfigData_Base64")
+            proto = bc.parse_ovpn(encoded).get("proto") if encoded else None
+        except Exception:
+            proto = None
+        if proto and proto.startswith("tcp"):
+            tcp_items.append(item)
+    if tcp_items and len(tcp_items) != len(items):
+        log("%s TCP preference: filtered non-TCP nodes=%d" %
+            (tier, len(items) - len(tcp_items)))
+        return tcp_items
+    return items
+
+
+def _build_preferred(admitted, unknown_alive, pin_row, country):
+    """Build the preferred pool and return it with verification counters."""
+    if not POOL_VERIFY:
+        preferred = (admitted + unknown_alive)[:TOP_N]
+        if pin_row is not None and pin_row not in preferred:
+            preferred.append(pin_row)
+            log("pinned node appended to preferred proxies (slot guarantee)")
+        return preferred, 0, 0
+
+    preferred = []
+    verified = 0
+    tested = 0
+    measured = set()
+    for item in admitted:
+        if len(preferred) >= TOP_N or tested >= TOP_N + 6:
+            break
+        ip = item[3]["IP"]
+        if pin_row is not None and ip == pin_row[3]["IP"]:
+            # Pin already passed the same test this round; it does not
+            # consume the TOP_N+6 measurement budget.
+            passed = True
+        else:
+            tested += 1
+            measured.add(ip)
+            try:
+                passed = mihomo_path_test(item[3], country)
+            except Exception:
+                passed = False
+            log("pool gw-path test [%s] %s (%s): %s"
+                % (country, item[3]["HostName"], ip,
+                   "PASS" if passed else "FAIL"))
+        if passed:
+            preferred.append(item)
+            verified += 1
+
+    if verified < 3:
+        log("WARN: %s pool gw-path verified=%d; filling with unmeasured admitted"
+            % (country, verified))
+        for item in admitted:
+            if len(preferred) >= TOP_N:
+                break
+            if item[3]["IP"] not in measured and item not in preferred:
+                preferred.append(item)
+        if len(preferred) < TOP_N:
+            for item in unknown_alive:
+                if len(preferred) >= TOP_N:
+                    break
+                preferred.append(item)
+    elif len(preferred) < TOP_N:
+        for item in unknown_alive:
+            if len(preferred) >= TOP_N:
+                break
+            preferred.append(item)
+
+    if pin_row is not None and pin_row not in preferred:
+        preferred.append(pin_row)
+        log("pinned node appended to preferred proxies (slot guarantee)")
+    return preferred, verified, tested
+
+
 # ---------------- main harvest ----------------
 
 def harvest_country(raw, country, state):
@@ -944,6 +1094,8 @@ def harvest_country(raw, country, state):
                      if results[x[3]["IP"]][0]
                      and not verdicts.get(x[3]["IP"])]
     unknown_alive.sort(key=_admit_key)
+    admitted = _tcp_preferred(admitted, "admitted")
+    unknown_alive = _tcp_preferred(unknown_alive, "unknown_alive")
     ip_pass = sum(1 for x in cand
                   if verdicts.get(x[3]["IP"])
                   and not verdicts[x[3]["IP"]]["hosting"])
@@ -1032,13 +1184,8 @@ def harvest_country(raw, country, state):
             % (country, old_ip, cr["IP"], switch_reason))
         pin_row = chosen_pin
 
-    # --- preferred pool: top TOP_N, known-good first then demoted
-    # unknown-verdict nodes filling remaining slots; pin guaranteed ---
-    preferred = (admitted + unknown_alive)[:TOP_N]
-    pref_ips = {x[3]["IP"] for x in preferred}
-    if pin_row is not None and pin_row[3]["IP"] not in pref_ips:
-        preferred.append(pin_row)
-        log("pinned node appended to preferred proxies (slot guarantee)")
+    preferred, pool_verified, pool_tested = _build_preferred(
+        admitted, unknown_alive, pin_row, country)
 
     blocks, pool_names = [], []
     for item in preferred:
@@ -1057,7 +1204,8 @@ def harvest_country(raw, country, state):
              "ip_pass": ip_pass, "admitted": len(admitted),
              "unknown_demoted": sum(1 for x in preferred
                                     if not verdicts.get(x[3]["IP"])),
-             "pool": len(pool_names), "pinned": pinned["ip"]}
+             "pool": len(pool_names), "pool_verified": pool_verified,
+             "pool_tested": pool_tested, "pinned": pinned["ip"]}
     return blocks, pool_names, pinned["name"], stats
 
 
@@ -1202,20 +1350,37 @@ def run(args):
             state["pinned"] = first_pin
     save_state(state)
     for country, stats in all_stats.items():
-        log("pool[%s]: %s" % (country,
-                              ", ".join(pref_by_country[country][1])))
-        log("harvest done[%(country)s]: candidates=%(candidates)d alive=%(alive)d "
-            "ip_pass=%(ip_pass)d admitted=%(admitted)d unknown_demoted=%(unknown_demoted)d pool=%(pool)d "
-            "pinned=%(pinned)s" % dict(stats, country=country))
+        _log_harvest_summary(country, stats, pref_by_country)
     log("harvest done: countries=%s activated=%s"
         % (",".join(all_stats), ok))
     return 0 if (ok and not publish_failed) else 1
+
+
+def _log_harvest_summary(country, stats, pref_by_country):
+    names = pref_by_country.get(country, ([], []))[1]
+    log("pool[%s]: %s" % (country, ", ".join(names)))
+    values = {
+        "candidates": stats.get("candidates", 0),
+        "alive": stats.get("alive", 0),
+        "ip_pass": stats.get("ip_pass", 0),
+        "admitted": stats.get("admitted", 0),
+        "unknown_demoted": stats.get("unknown_demoted", 0),
+        "pool": stats.get("pool", 0),
+        "pool_verified": stats.get("pool_verified", 0),
+        "pinned": stats.get("pinned", "none"),
+        "country": country,
+    }
+    log("harvest done[%(country)s]: candidates=%(candidates)d alive=%(alive)d "
+        "ip_pass=%(ip_pass)d admitted=%(admitted)d "
+        "unknown_demoted=%(unknown_demoted)d pool=%(pool)d "
+        "pool_verified=%(pool_verified)d pinned=%(pinned)s" % values)
 
 
 def main():
     global DIR, STATE_PATH, LOG_PATH, CONFIG, NEWCFG, STD_POOL
     global MIHOMO, SERVICE, COUNTRIES, TOP_N, CONCURRENCY, TEST_TIMEOUT
     global SS_PORT, PIN_PORT, PIN_PORTS, PUBLIC_HOST, NO_RESTART
+    global POOL_VERIFY
     global UR_URL, UR_PORT
     global RISK_SCORING, RISK_URL_TEMPLATE, RISK_CACHE_TTL, RISK_PIN_MIN
     global RISK_CANDIDATE_MAX, RISK_SWITCH_GAP, RISK_UNKNOWN_SCORE
@@ -1239,6 +1404,8 @@ def main():
     ap.add_argument("--no-restart", action="store_true",
                     help="validate and swap the config but do not restart "
                          "anything (non-systemd setups)")
+    ap.add_argument("--no-pool-verify", action="store_true",
+                    help="skip per-node Mihomo data-plane pool verification")
     ap.add_argument("--ss-port", type=int, default=443,
                     help="auto-pool Shadowsocks listener port (default: 443)")
     ap.add_argument("--pin-port", type=int, default=2053,
@@ -1372,6 +1539,7 @@ def main():
         return 1
     PUBLIC_HOST = args.public_host
     NO_RESTART = args.no_restart
+    POOL_VERIFY = not args.no_pool_verify
 
     if not shutil.which("openvpn") and not os.path.exists("/usr/sbin/openvpn"):
         log("ERROR: openvpn binary not found on this box; install it first")
